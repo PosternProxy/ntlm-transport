@@ -56,8 +56,19 @@ type NTLMTransport struct {
 
 	ctx caddy.Context
 
-	transports   map[string]*http.Transport
+	transports   map[string]*clientTransport
 	transportsMu *sync.RWMutex
+}
+
+// clientTransport is the upstream transport bound to one downstream address.
+// inflight is the number of RoundTrips currently using it. abandon is set
+// when the RoundTrip that created it fails or is canceled. The map entry
+// stays until inflight reaches zero so a concurrent request is not removed
+// while it is still using the transport.
+type clientTransport struct {
+	rt       *http.Transport
+	inflight int
+	abandon  bool
 }
 
 // CaddyModule returns the Caddy module information.
@@ -75,7 +86,7 @@ func (NTLMTransport) CaddyModule() caddy.ModuleInfo {
 // Provision sets up the transport module.
 func (n *NTLMTransport) Provision(ctx caddy.Context) error {
 	n.ctx = ctx
-	n.transports = make(map[string]*http.Transport)
+	n.transports = make(map[string]*clientTransport)
 	n.transportsMu = new(sync.RWMutex)
 
 	if n.HTTPTransport == nil {
@@ -110,52 +121,76 @@ func (n *NTLMTransport) Provision(ctx caddy.Context) error {
 func (n *NTLMTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	n.HTTPTransport.SetScheme(req)
 
-	// when the upstream connection is closed, make sure
-	// we close the downstream connection with the client
-	// when this request is done; we only do this if
-	// using a bound transport
-	closeDownstreamIfClosedUpstream := func() {
-		n.transportsMu.Lock()
-		if _, ok := n.transports[req.RemoteAddr]; !ok {
-			req.Close = true
-		}
-		n.transportsMu.Unlock()
+	transport, bound, created, err := n.acquireTransport(req)
+	if err != nil {
+		return nil, err
+	}
+	if bound {
+		defer n.closeDownstreamIfUnbound(req)
 	}
 
-	// first, see if this downstream connection is
-	// already bound to a particular transport
-	// (transports are abstractions over connections
-	// to our upstream, and NTLM auth requires
-	// preserving authentication state for separate
-	// connections over multiple roundtrips, sigh)
+	resp, err := transport.RoundTrip(req)
+	if bound {
+		n.finishBound(req.RemoteAddr, transport, created && err != nil)
+	}
+	return resp, err
+}
+
+// acquireTransport returns the transport for req. The mutex is held only
+// for the map lookup and insert, including the path where newTransport fails.
+func (n *NTLMTransport) acquireTransport(req *http.Request) (transport *http.Transport, bound, created bool, err error) {
 	n.transportsMu.Lock()
-	transport, ok := n.transports[req.RemoteAddr]
-	if ok {
-		n.transportsMu.Unlock()
-		defer closeDownstreamIfClosedUpstream()
-		return transport.RoundTrip(req)
+	defer n.transportsMu.Unlock()
+
+	if existing, ok := n.transports[req.RemoteAddr]; ok {
+		existing.inflight++
+		return existing.rt, true, false, nil
 	}
 
-	// otherwise, start by assuming we will use
-	// the default transport that carries all
-	// normal/non-NTLM-authenticated requests
-	transport = n.HTTPTransport.Transport
-
-	// but if this request begins the NTLM authentication
-	// process, we need to pin it to a specific transport
-	if requestHasAuth(req) {
-		var err error
-		transport, err = n.newTransport()
-		if err != nil {
-			return nil, fmt.Errorf("making new transport for %s: %v", req.RemoteAddr, err)
-		}
-		n.transports[req.RemoteAddr] = transport
-		defer closeDownstreamIfClosedUpstream()
+	if !requestHasAuth(req) {
+		return n.HTTPTransport.Transport, false, false, nil
 	}
+
+	transport, err = n.newTransport()
+	if err != nil {
+		return nil, false, false, fmt.Errorf("making new transport for %s: %v", req.RemoteAddr, err)
+	}
+	n.transports[req.RemoteAddr] = &clientTransport{rt: transport, inflight: 1}
+	return transport, true, true, nil
+}
+
+func (n *NTLMTransport) closeDownstreamIfUnbound(req *http.Request) {
+	n.transportsMu.Lock()
+	_, ok := n.transports[req.RemoteAddr]
 	n.transportsMu.Unlock()
+	if !ok {
+		req.Close = true
+	}
+}
 
-	// finally, do the roundtrip with the transport we selected
-	return transport.RoundTrip(req)
+// finishBound drops one in-flight user. A failed creating call marks the
+// entry abandoned. It is removed only when no RoundTrip is still using the
+// same transport value.
+func (n *NTLMTransport) finishBound(addr string, rt *http.Transport, failedOwner bool) {
+	n.transportsMu.Lock()
+	entry, ok := n.transports[addr]
+	if !ok || entry.rt != rt {
+		n.transportsMu.Unlock()
+		return
+	}
+	if entry.inflight > 0 {
+		entry.inflight--
+	}
+	if failedOwner {
+		entry.abandon = true
+	}
+	if !entry.abandon || entry.inflight > 0 {
+		n.transportsMu.Unlock()
+		return
+	}
+	delete(n.transports, addr)
+	n.transportsMu.Unlock()
+	rt.CloseIdleConnections()
 }
 
 // newTransport makes an NTLM-compatible transport.
@@ -183,6 +218,10 @@ func (n *NTLMTransport) newTransport() (*http.Transport, error) {
 		return conn, nil
 	}
 
+	// One downstream connection keeps a single upstream socket. Distinct
+	// downstream addresses still get distinct transports.
+	transport.MaxConnsPerHost = 1
+
 	return transport, nil
 }
 
@@ -208,11 +247,11 @@ func (n *NTLMTransport) Cleanup() error {
 	// is therefore released before the connections are closed.
 	n.transportsMu.Lock()
 	transports := n.transports
-	n.transports = make(map[string]*http.Transport)
+	n.transports = make(map[string]*clientTransport)
 	n.transportsMu.Unlock()
 
-	for _, t := range transports {
-		t.CloseIdleConnections()
+	for _, entry := range transports {
+		entry.rt.CloseIdleConnections()
 	}
 
 	return nil

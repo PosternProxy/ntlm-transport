@@ -1,0 +1,19 @@
+This is a fork of github.com/caddyserver/ntlm-transport
+(commit a593c877efa2305832596a2d48432de38abd273d).
+
+Upstream copyright remains with Matthew Holt and The Caddy Authors.
+This fork is distributed under the Apache License, Version 2.0.
+The Caddy module ID is unchanged: http.reverse_proxy.transport.http_ntlm.
+
+Changes in this fork:
+
+1. RoundTrip releases its transport map lock when creating a per-client
+   transport fails. The upstream return path held the lock for the rest
+   of the process.
+2. A per-client transport created by a failed or canceled authenticated
+   RoundTrip is removed and closed once no RoundTrip is still using that
+   same transport. Upstream left the map entry in place until Cleanup
+   when the upstream connection's Close never ran.
+3. Each per-client transport sets MaxConnsPerHost to 1, so one downstream
+   connection uses one upstream socket. The map is still keyed only by
+   the downstream connection address.
